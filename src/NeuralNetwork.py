@@ -56,6 +56,9 @@ class Activation_ReLU:
         self.dinputs = dvalues.copy()
         #zero gradient where the dvalues are negative
         self.dinputs[self.inputs <=0] = 0
+
+    def predictions(self,outputs):
+        return outputs
     
 
 
@@ -83,33 +86,41 @@ class Activation_Softmax:
             #calculate sample-wise gradient and add it to the array of sample gradientes
             self.dinputs[index] = np.dot(jacobian_matrix, single_dvalues)
 
+    def predictions(self, outputs):
+        return np.argmax(outputs, axis=1)
+
 class Loss: #common loss class
     #calculates the data and regularization losses given model output and ground truth values
+
+    def regularization_loss(self):
+        regularization_loss = 0 #By default
+
+        for layer in self.trainable_layers:
+            if layer.weight_regularizer_l1>0:
+                regularization_loss+= layer.weight_regularizer_l1 * np.sum(np.abs(layer.weights))
+            
+            if layer.weight_regularizer_l2>0:
+                regularization_loss+= layer.weight_regularizer_l2 * np.sum(np.abs(layer.weights)**2)
+            
+            if layer.bias_regularizer_l1>0:
+                regularization_loss+= layer.bias_regularizer_l1 * np.sum(np.abs(layer.biases))
+
+            if layer.bias_regularizer_l2>0:
+                regularization_loss+= layer.bias_regularizer_l2 * np.sum(np.abs(layer.biases)**2)
+        
+        return regularization_loss
+
+    
+    def remember_trainable_layers(self, trainable_layers):
+        self.trainable_layers = trainable_layers
+
+    
     def calculate(self, output, y):
         #calculate sample losses
         sample_losses = self.forward(output,y)
         data_loss = np.mean(sample_losses)
         return data_loss
-
-    def regularization_loss(self, layer):
-        regularization_loss = 0 #By default
-
-        if layer.weight_regularizer_l1>0:
-            regularization_loss+= layer.weight_regularizer_l1 * np.sum(np.abs(layer.weights))
         
-        if layer.weight_regularizer_l2>0:
-            regularization_loss+= layer.weight_regularizer_l2 * np.sum(np.abs(layer.weights)**2)
-        
-        if layer.bias_regularizer_l1>0:
-            regularization_loss+= layer.bias_regularizer_l1 * np.sum(np.abs(layer.biases))
-
-        if layer.bias_regularizer_l2>0:
-            regularization_loss+= layer.bias_regularizer_l2 * np.sum(np.abs(layer.biases)**2)
-        
-        return regularization_loss
-        
-
-
 
 class Loss_CategoricalCrossentropy(Loss): #cross entropy loss 
 
@@ -377,6 +388,11 @@ class Activation_Sigmoid:
     def backward(self, dvalues):
         self.dinputs = dvalues * (1 -self.output)*self.output
 
+    def predictions(self, outputs):
+        return (outputs > 0.5)*1
+
+   
+
 
 class Loss_BinaryCrossentropy(Loss):
     def forward(self, y_pred, y_true):
@@ -403,6 +419,9 @@ class Activation_linear:
     def backward(self, dvalues):
         self.dinputs = dvalues.copy()
 
+    def predictions(self,outputs):
+        return outputs
+
 
 class Loss_MeanSquaredError(Loss):
     def forward(self, y_pred, y_true):
@@ -426,5 +445,102 @@ class Loss_MeanAbsoluteError(Loss): # L1 loss
         samples = len(dvalues)
         outputs = len(dvalues[0])
         
-        self.dinputs = np.sign(y_true - dvalues) / outputs
+        self.dinputs = np.sign(dvalues - y_true) / outputs
         self.dinputs = self.dinputs / samples
+
+
+class Layer_Input:
+    def forward(self, inputs):
+        self.output = inputs
+
+
+class Accuracy:
+    def calculate(self, predictions, y):
+        comparisons = self.compare(predictions, y)
+        accuracy = np.mean(comparisons)
+        return accuracy
+
+class Accuracy_Regression(Accuracy):
+    def __init__(self):
+        self.precision = None
+
+    def init(self, y, reinit=False):
+        if self.precision is None or reinit:
+            self.precision = np.std(y)/250
+
+    def compare(self, predictions, y):
+        return np.absolute(predictions - y) < self.precision
+
+class Model:
+    def __init__(self):
+        self.layers = []
+
+    def add(self, layer):
+        self.layers.append(layer)
+
+    def set(self, *, loss, optimizer, accuracy):
+        self.loss = loss
+        self.optimizer = optimizer
+        self.accuracy = accuracy
+
+    def finalize(self):
+        self.input_layer = Layer_Input()
+        layer_count = len(self.layers)
+        self.trainable_layers = []
+
+        for i in range(layer_count):
+            if i == 0:
+                self.layers[i].prev = self.input_layer
+                self.layers[i].next = self.layers[i+1]
+            elif i<layer_count -1:
+                self.layers[i].prev = self.layers[i-1]
+                self.layers[i].next = self.layers[i+1]
+            else:
+                self.layers[i].prev = self.layers[i-1]
+                self.layers[i].next = self.loss
+                self.output_layer_activation = self.layers[i]
+
+            if hasattr(self.layers[i], 'weights'):
+                self.trainable_layers.append(self.layers[i])
+
+        self.loss.remember_trainable_layers(self.trainable_layers)
+
+    def train(self, X, y, *, epochs=1, print_every=1):
+        self.accuracy.init(y)
+
+        for epoch in range(1, epochs+1):
+            output = self.forward(X)
+            data_loss = self.loss.calculate(output, y)
+            regularization_loss = self.loss.regularization_loss()
+            loss = data_loss + regularization_loss
+
+            predictions = self.output_layer_activation.predictions(output)
+            accuracy = self.accuracy.calculate(predictions, y)
+            self.backward(output,y)
+
+            self.optimizer.pre_update_params()
+            for layer in self.trainable_layers:
+                self.optimizer.update_params(layer)
+            self.optimizer.post_update_params()
+
+            if not epoch % print_every:
+                print(f'epoch: {epoch}, ' +
+                    f'acc: {accuracy:.3f}, ' +
+                    f'loss: {loss:.3f} (' +
+                    f'data_loss: {data_loss:.3f}, ' +
+                    f'reg_loss: {regularization_loss:.3f}), ' +
+                    f'lr: {self.optimizer.current_learning_rate}')
+
+                
+    def forward(self, X):
+        self.input_layer.forward(X)
+
+        for layer in self.layers:
+            layer.forward(layer.prev.output)
+        return layer.output       
+
+    def backward(self, output, y):
+        self.loss.backward(output, y)
+
+        for layer in reversed(self.layers):
+            layer.backward(layer.next.dinputs)

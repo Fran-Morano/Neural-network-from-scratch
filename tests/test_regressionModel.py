@@ -76,8 +76,9 @@ for epoch in range(10001):
     optimizer.pre_update_params()
     optimizer.update_params(dense1)
     optimizer.update_params(dense2)
+    optimizer.update_params(dense3)
     optimizer.post_update_params()
-
+   
 
 import matplotlib.pyplot as plt
 X_test, y_test = sine_data()
