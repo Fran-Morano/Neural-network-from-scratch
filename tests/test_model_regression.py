@@ -9,6 +9,7 @@ from nnfs.datasets import sine_data
 # Create dataset
 X, y = sine_data()
 
+
 # Instantiate the model
 model = Model()
 # Add layers

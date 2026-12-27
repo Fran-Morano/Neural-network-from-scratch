@@ -11,7 +11,7 @@ class Dense_layer:
         self.bias_regularizer_l1 = bias_regularizer_l1
         self.bias_regularizer_l2 = bias_regularizer_l2
 
-    def forward (self, inputs):
+    def forward (self, inputs, training):
         #calculate output values
         self.output = np.dot(inputs, self.weights) + self.biases
         self.inputs = inputs
@@ -46,7 +46,7 @@ class Dense_layer:
 
 
 class Activation_ReLU:
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         #calculates outputs values from inputs
         self.output = np.maximum(0, inputs)
         self.inputs = inputs
@@ -64,7 +64,7 @@ class Activation_ReLU:
 
 
 class Activation_Softmax:
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         # get unnormalized probabilities
         exp_values = np.exp(inputs -np.max(inputs, axis=1, keepdims=True))
 
@@ -115,11 +115,15 @@ class Loss: #common loss class
         self.trainable_layers = trainable_layers
 
     
-    def calculate(self, output, y):
+    def calculate(self, output, y, *, include_regularization=False):
         #calculate sample losses
         sample_losses = self.forward(output,y)
         data_loss = np.mean(sample_losses)
-        return data_loss
+
+        if not include_regularization:
+            return data_loss
+        
+        return data_loss, self.regularization_loss()
         
 
 class Loss_CategoricalCrossentropy(Loss): #cross entropy loss 
@@ -158,22 +162,7 @@ class Loss_CategoricalCrossentropy(Loss): #cross entropy loss
 
 # Softmax classifier - combined Softmax activation
 # and cross-entropy loss for faster backward step
-class Activation_Softmax_Loss_CategoricalCrossentropy():
-
-    # Creates activation and loss function objects
-    def __init__(self):
-        self.activation = Activation_Softmax()
-        self.loss = Loss_CategoricalCrossentropy()
-
-    # Forward pass
-    def forward(self, inputs, y_true):
-        # Output layer's activation function
-        self.activation.forward(inputs)
-        # Set the output
-        self.output = self.activation.output
-        # Calculate and return loss value
-        return self.loss.calculate(self.output, y_true)
-    
+class Activation_Softmax_Loss_CategoricalCrossentropy(): 
     # Backward pass
     def backward(self, dvalues, y_true):
         # Number of samples
@@ -371,8 +360,12 @@ class layer_dropout():
     def __init__(self, rate):
         self.rate = 1 - rate
 
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         self.inputs = inputs
+        if not training:
+            self.output = inputs.copy()
+            return
+
         self.binary_mask = np.random.binomial(1, self.rate, size=inputs.shape)/self.rate
         self.output = inputs * self.binary_mask
 
@@ -381,7 +374,7 @@ class layer_dropout():
 
 
 class Activation_Sigmoid:
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         self.inputs = inputs
         self.output = 1/(1+np.exp(-inputs))
 
@@ -412,7 +405,7 @@ class Loss_BinaryCrossentropy(Loss):
 
 
 class Activation_linear:
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         self.inputs = inputs
         self.output = inputs
 
@@ -450,7 +443,7 @@ class Loss_MeanAbsoluteError(Loss): # L1 loss
 
 
 class Layer_Input:
-    def forward(self, inputs):
+    def forward(self, inputs, training):
         self.output = inputs
 
 
@@ -471,9 +464,23 @@ class Accuracy_Regression(Accuracy):
     def compare(self, predictions, y):
         return np.absolute(predictions - y) < self.precision
 
+
+class Accuracy_categorical(Accuracy):
+    def __init__(self, *, binary=False):
+        self.binary = binary
+
+    def init(self, y):
+        pass
+
+    def compare(self, predictions, y):
+        if not self.binary and len(y.shape) == 2:
+            y = np.argmax(y, axis=1)
+        return predictions == y
+
 class Model:
     def __init__(self):
         self.layers = []
+        self.softmax_classifier_output = None
 
     def add(self, layer):
         self.layers.append(layer)
@@ -505,13 +512,15 @@ class Model:
 
         self.loss.remember_trainable_layers(self.trainable_layers)
 
-    def train(self, X, y, *, epochs=1, print_every=1):
+        if isinstance(self.layers[-1], Activation_Softmax) and isinstance(self.loss, Loss_CategoricalCrossentropy):
+            self.softmax_classifier_output = Activation_Softmax_Loss_CategoricalCrossentropy()
+
+    def train(self, X, y, *, epochs=1, print_every=1, validation_data=None):
         self.accuracy.init(y)
 
         for epoch in range(1, epochs+1):
-            output = self.forward(X)
-            data_loss = self.loss.calculate(output, y)
-            regularization_loss = self.loss.regularization_loss()
+            output = self.forward(X, training=True)
+            data_loss, regularization_loss = self.loss.calculate(output, y, include_regularization=True)
             loss = data_loss + regularization_loss
 
             predictions = self.output_layer_activation.predictions(output)
@@ -531,16 +540,32 @@ class Model:
                     f'reg_loss: {regularization_loss:.3f}), ' +
                     f'lr: {self.optimizer.current_learning_rate}')
 
+        if validation_data is not None:
+            X_val, y_val = validation_data
+            output = self.forward(X_val)
+            loss = self.loss.calculate(output, y_val)
+            predictions = self.output_layer_activation.predictions(output)
+            accuracy = self.accuracy.calculate(predictions, y_val)
+
+            print(f'validation, ' +
+                f'acc: {accuracy:.3f}, ' +
+                f'loss: {loss:.3f}')
+
                 
-    def forward(self, X):
-        self.input_layer.forward(X)
+    def forward(self, X, training):
+        self.input_layer.forward(X, training)
 
         for layer in self.layers:
-            layer.forward(layer.prev.output)
+            layer.forward(layer.prev.output, training)
         return layer.output       
 
     def backward(self, output, y):
-        self.loss.backward(output, y)
+        if self.softmax_classifier_output is not None:
+            self.softmax_classifier_output.backward(output, y)
 
-        for layer in reversed(self.layers):
+            self.layers[-1].dinputs = self.softmax_classifier_output.dinputs
+
+        for layer in reversed(self.layers[:-1]):
             layer.backward(layer.next.dinputs)
+
+        return
