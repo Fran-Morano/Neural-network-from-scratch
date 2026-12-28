@@ -2,3 +2,6 @@
 __pycache__/
 *.py[cod]
 .vscode/
+fashion_mnist_images/
+fashion_mnist_images.zip
+venv/

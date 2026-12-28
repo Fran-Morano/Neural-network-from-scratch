@@ -1,4 +1,9 @@
 import numpy as np
+import nnfs
+nnfs.init()
+import numpy as np
+import cv2
+import os
 
 class Dense_layer:
     def __init__ (self, n_inputs, n_neurons, weight_regularizer_l1=0, weight_regularizer_l2=0, bias_regularizer_l1=0, bias_regularizer_l2=0):
@@ -120,11 +125,26 @@ class Loss: #common loss class
         sample_losses = self.forward(output,y)
         data_loss = np.mean(sample_losses)
 
+        self.accumulated_sum += np.sum(sample_losses)
+        self.accumulated_count += len(sample_losses)
+
         if not include_regularization:
             return data_loss
         
         return data_loss, self.regularization_loss()
-        
+
+
+    def calculate_accumulated(self, *, include_regularization=False):
+        data_loss = self.accumulated_sum / self.accumulated_count
+        if not include_regularization:
+            return data_loss
+                
+        return data_loss, self.regularization_loss()
+
+    def new_pass(self):
+        self.accumulated_sum=0
+        self.accumulated_count=0
+
 
 class Loss_CategoricalCrossentropy(Loss): #cross entropy loss 
 
@@ -451,7 +471,18 @@ class Accuracy:
     def calculate(self, predictions, y):
         comparisons = self.compare(predictions, y)
         accuracy = np.mean(comparisons)
+        self.accumulated_sum += np.sum(comparisons)
+        self.accumulated_count += len(comparisons)
         return accuracy
+
+    def calculate_accumulated(self):
+        accuracy = self.accumulated_sum/self.accumulated_count
+        return accuracy
+
+    def new_pass(self):
+        self.accumulated_count = 0
+        self.accumulated_sum = 0
+
 
 class Accuracy_Regression(Accuracy):
     def __init__(self):
@@ -515,41 +546,92 @@ class Model:
         if isinstance(self.layers[-1], Activation_Softmax) and isinstance(self.loss, Loss_CategoricalCrossentropy):
             self.softmax_classifier_output = Activation_Softmax_Loss_CategoricalCrossentropy()
 
-    def train(self, X, y, *, epochs=1, print_every=1, validation_data=None):
+    def train(self, X, y, *, epochs=1, batch_size=None, print_every=1, validation_data=None):
         self.accuracy.init(y)
 
+        train_steps = 1
+        if validation_data is not None:
+            validation_steps=1
+            X_val, y_val = validation_data
+
+        if batch_size is not None:
+            train_steps = len(X)//batch_size
+            if train_steps*batch_size<len(X):
+                train_steps+=1
+
+            if validation_data is not None:
+                validation_steps = len(X_val)//batch_size
+                if validation_steps*batch_size<len(X_val):
+                    validation_steps+=1
+
         for epoch in range(1, epochs+1):
-            output = self.forward(X, training=True)
-            data_loss, regularization_loss = self.loss.calculate(output, y, include_regularization=True)
-            loss = data_loss + regularization_loss
+            print(f'epoch: {epoch}')
+            self.loss.new_pass()
+            self.accuracy.new_pass()
 
-            predictions = self.output_layer_activation.predictions(output)
-            accuracy = self.accuracy.calculate(predictions, y)
-            self.backward(output,y)
+            for step in range(train_steps):
+                if batch_size is None:
+                    batch_X = X
+                    batch_y = y
+                else:
+                    batch_X = X[step*batch_size:(step+1)*batch_size]
+                    batch_y = y[step*batch_size:(step+1)*batch_size]
 
-            self.optimizer.pre_update_params()
-            for layer in self.trainable_layers:
-                self.optimizer.update_params(layer)
-            self.optimizer.post_update_params()
 
-            if not epoch % print_every:
-                print(f'epoch: {epoch}, ' +
-                    f'acc: {accuracy:.3f}, ' +
-                    f'loss: {loss:.3f} (' +
-                    f'data_loss: {data_loss:.3f}, ' +
-                    f'reg_loss: {regularization_loss:.3f}), ' +
-                    f'lr: {self.optimizer.current_learning_rate}')
+                output = self.forward(batch_X, training=True)
+                data_loss, regularization_loss = self.loss.calculate(output, batch_y, include_regularization=True)
+                loss = data_loss + regularization_loss
+
+                predictions = self.output_layer_activation.predictions(output)
+                accuracy = self.accuracy.calculate(predictions, batch_y)
+                self.backward(output, batch_y)
+
+                self.optimizer.pre_update_params()
+                for layer in self.trainable_layers:
+                    self.optimizer.update_params(layer)
+                self.optimizer.post_update_params()
+
+                if not step % print_every or step==train_steps-1:
+                    print(f'step: {step}, ' +
+                        f'acc: {accuracy:.3f}, ' +
+                        f'loss: {loss:.3f} (' +
+                        f'data_loss: {data_loss:.3f}, ' +
+                        f'reg_loss: {regularization_loss:.3f}), ' +
+                        f'lr: {self.optimizer.current_learning_rate}')
+
+        epoch_data_loss, epoch_data_regularization_loss = self.loss.calculate_accumulated(include_regularization = True)
+        epoch_loss = epoch_data_loss + epoch_data_regularization_loss
+        epoch_accuracy = self.accuracy.calculate_accumulated()
+
+        print(f'epoch: {epoch}, ' +
+            f'acc: {epoch_accuracy:.3f}, ' +
+            f'loss: {epoch_loss:.3f} (' +
+            f'data_loss: {epoch_data_loss:.3f}, ' +
+            f'reg_loss: {epoch_data_regularization_loss:.3f}), ' +
+            f'lr: {self.optimizer.current_learning_rate}')
 
         if validation_data is not None:
-            X_val, y_val = validation_data
-            output = self.forward(X_val)
-            loss = self.loss.calculate(output, y_val)
-            predictions = self.output_layer_activation.predictions(output)
-            accuracy = self.accuracy.calculate(predictions, y_val)
+            self.loss.new_pass()
+            self.accuracy.new_pass()
+            for step in range(validation_steps):
+                if batch_size is None:
+                    batch_X = X_val
+                    batch_y = y_val
+                else:
+                    batch_X = X_val[step*batch_size:(step+1)*batch_size]
+                    batch_y = y_val[step*batch_size:(step+1)*batch_size]
+
+                output = self.forward(batch_X, training=False)
+                loss = self.loss.calculate(output, batch_y)
+                predictions = self.output_layer_activation.predictions(output)
+                accuracy = self.accuracy.calculate(predictions, batch_y)
+
+            validation_loss = self.loss.calculate_accumulated()
+            validation_accuracy = self.accuracy.calculate_accumulated()
 
             print(f'validation, ' +
-                f'acc: {accuracy:.3f}, ' +
-                f'loss: {loss:.3f}')
+                f'acc: {validation_accuracy:.3f}, ' +
+                f'loss: {validation_loss:.3f}')
 
                 
     def forward(self, X, training):
@@ -569,3 +651,28 @@ class Model:
             layer.backward(layer.next.dinputs)
 
         return
+
+def load_mnist_dataset(dataset, path):
+    labels = os.listdir(os.path.join(path, dataset))
+    # Create lists for samples and labels
+    X = []
+    y = []
+    # For each label folder
+    for label in labels:
+        # And for each image in given folder
+        for file in os.listdir(os.path.join('fashion_mnist_images', 'train', label)):
+            # Read the image
+            image = cv2.imread(os.path.join('fashion_mnist_images/train', label, file), cv2.IMREAD_UNCHANGED)
+            # And append it and a label to the lists
+            X.append(image)
+            y.append(label)
+
+    return np.array(X), np.array(y).astype('uint8')
+
+def create_data_mnist(path):
+    # Load both sets separately
+    X, y = load_mnist_dataset('train', path)
+    X_test, y_test = load_mnist_dataset('test', path)
+    # And return all the data
+    return X, y, X_test, y_test
+    
